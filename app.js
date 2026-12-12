@@ -31,7 +31,7 @@ function resultLabel(pick, recordVerified) {
 function renderPicks(picks) {
   const list = byId("stockList");
   if (!picks.length) {
-    list.innerHTML = `<div class="empty">今日没有满足严格条件的标的，建议空仓。</div>`;
+    list.innerHTML = `<div class="empty">该交易日的快照没有记录入选标的。</div>`;
     return;
   }
   list.innerHTML = picks.map((pick) => {
@@ -132,14 +132,31 @@ async function main() {
     ? verified.reduce((sum, record) => sum + record.win_rate, 0) / verified.length
     : 0;
 
-  byId("syncTime").textContent = meta.generatedAt ? `同步于 ${meta.generatedAt}` : "本地快照";
+  const snapshotNotice = byId("snapshotNotice");
+  const marketToday = new Intl.DateTimeFormat("sv-SE", {
+    timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
+  }).format(new Date());
+  const daysOld = latest ? (Date.parse(marketToday) - Date.parse(latest.date)) / 86400000 : NaN;
+  snapshotNotice.hidden = Number.isFinite(daysOld) && daysOld >= 0 && daysOld <= 3;
+  snapshotNotice.textContent = latest && Number.isFinite(daysOld) && daysOld > 3
+    ? `快照已超过 3 个自然日（最近一份：${latest.date}），以下仅为历史记录，并非最新行情。`
+    : "无法确认快照日期，以下不应视为最新行情。";
+  byId("syncTime").textContent = meta?.generatedAt ? `快照生成于 ${meta.generatedAt}` : "生成时间未知";
+  byId("snapshotSource").textContent = meta?.source === "github-actions" ? "自动生成"
+    : meta?.source === "local-snapshot" ? "本地快照" : "未记录";
   byId("latestDate").textContent = latest?.date || "--";
   byId("mode").textContent = mode;
   byId("mode").className = mode === "稳健防守" ? "cold" : "hot";
   byId("winRate").textContent = typeof displayWinRate === "number" ? fmtPct(displayWinRate) : "待验证";
-  byId("todayNote").textContent = lastVerified
+  const verificationNote = lastVerified
     ? `最近一次验证：${lastVerified.date}，胜率 ${fmtPct(lastVerified.win_rate)}。`
     : "暂无验证数据。";
+  const { usableCount, candidateCount } = meta?.scan ?? {};
+  const coverageNote = meta?.targetDate === latest?.date && Number.isInteger(usableCount)
+    && Number.isInteger(candidateCount) && usableCount < candidateCount
+    ? ` 本次只有 ${usableCount}/${candidateCount} 个候选有可用行情，快照覆盖不完整。`
+    : "";
+  byId("todayNote").textContent = verificationNote + coverageNote;
   byId("totalDays").textContent = String(entries.length);
   byId("verifiedDays").textContent = String(verified.length);
   byId("avgRate").textContent = fmtPct(avg);
