@@ -12,7 +12,7 @@ function run(t, mode, target = "") {
   for (const dir of ["scripts", "data"]) mkdirSync(join(cwd, dir));
   copyFileSync(new URL("../scripts/update-state.mjs", import.meta.url), join(cwd, "scripts/update-state.mjs"));
   const state = { history: { "2026-09-23": { picks: [{ symkey: "old" }] } } };
-  if (!["noMA", "scan", "dry", "dryLatest", "once", "incomplete", "oldAggregate", "descending"].includes(mode)) state.history["2026-12-08"] = { picks: [], circuit_breaker_triggered: true };
+  if (!["noMA", "scan", "dry", "dryLatest", "once", "incomplete", "oldAggregate", "descending", "closeOnly"].includes(mode)) state.history["2026-12-08"] = { picks: [], circuit_breaker_triggered: true };
   if (["once", "incomplete", "oldAggregate"].includes(mode)) {
     state.params = { min_turnover: 300000000 };
     state.history["2026-12-07"] = { picks: [{symkey:"600002.XSHG", buy_price:1}, {symkey:mode === "incomplete" ? "600001.XSHG" : "600003.XSHG", buy_price:1}] };
@@ -23,7 +23,7 @@ function run(t, mode, target = "") {
   writeFileSync(join(cwd, "data/meta.json"), "{}");
   writeFileSync(join(cwd, "stub.mjs"), `
     const mode = process.env.MODE;
-    Date.now = () => Date.parse(mode === "early" ? "2026-12-08T02:00:00Z" : "2026-12-08T06:46:00Z");
+    Date.now = () => Date.parse(mode === "early" ? "2026-12-08T02:00:00Z" : mode === "closeOnly" ? "2026-12-08T07:20:00Z" : "2026-12-08T06:46:00Z");
     globalThis.setTimeout = (fn, ms) => { if (ms < 5000) queueMicrotask(fn); };
     globalThis.fetch = async url => {
       const request = new URL(url);
@@ -35,7 +35,7 @@ function run(t, mode, target = "") {
         const codes = mode === "duplicate" ? ["600001","600001","600001"] : ["600001","600002","600003"];
         return Response.json({ code:200, data:{total_pages:1, items: codes.map(symbol => ({
           symbol:symbol+".SH", name:symbol, status:"Normal", st:false,
-          ...bar(at), latest:mode === "badQuote" ? "" : "1.00"
+          ...bar(at), latest:mode === "badQuote" ? "" : mode === "closeOnly" ? undefined : "1.00"
         }))} });
       }
       if (!request.pathname.endsWith("/stock-candlesticks")) throw Error("unexpected endpoint");
@@ -67,7 +67,7 @@ for (const [mode, reason] of [["http", /HTTP 503/], ["empty", /empty ohlcs/], ["
     assert.match(r.stderr, reason);
   });
 }
-for (const mode of ["existing", "scan", "descending"]) {
+for (const mode of ["existing", "scan", "descending", "closeOnly"]) {
   test(mode + " tolerates first probe outage and skips non-adjacent verification", t => {
     const r = run(t, mode);
     assert.equal(r.status, 0, r.stderr);
