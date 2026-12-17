@@ -1,0 +1,70 @@
+name: Diagnose overnight snapshot (read only)
+
+on:
+  push:
+    branches: ["fix/snapshot-reliability"]
+    paths:
+      - "scripts/update-state.mjs"
+      - "test/update-state.test.mjs"
+      - ".github/workflows/snapshot-diagnostic.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: snapshot-diagnostic-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run isolated regression tests
+        run: node --test test/update-state.test.mjs
+      - name: Compare legacy and current FTShare routes (no credentials)
+        run: |
+          node --input-type=module <<'NODE'
+          const origin = "https://market.ft.tech";
+          const routes = [
+            ["legacy original benchmark", "/app/api/v2/stocks/601138.XSHG/ohlcs?span=DAY1&limit=2"],
+            ["current documented daily K-line (no API key)", "/gateway/api/v1/market/data/stock-candlesticks?" +
+              new URLSearchParams({symbol:"601138.SH", interval_unit:"day", until_ts_millis:String(Date.now()), limit:"2"})],
+            ["current documented quote list (no API key)", "/gateway/api/v1/market/data/daec/stocks?" +
+              new URLSearchParams({order_by:"turnover desc", page_no:"1", page_size:"2"})]
+          ];
+          for (const [label, path] of routes) {
+            try {
+              const response = await fetch(origin + path, {headers:{"X-Client-Name":"ft-claw","Content-Type":"application/json"},
+                signal:AbortSignal.timeout(15000), redirect:"manual"});
+              console.log(label, "HTTP", response.status, "content-type", response.headers.get("content-type"));
+              if (response.headers.get("content-type")?.includes("application/json")) {
+                const payload = await response.json();
+                const data = payload?.data;
+                console.log(label, "envelope", JSON.stringify({
+                  code: typeof payload?.code === "number" ? payload.code : String(payload?.code ?? ""),
+                  dataKind: Array.isArray(data) ? "array" : data === null ? "null" : typeof data,
+                  itemCount: Array.isArray(data) ? data.length : Array.isArray(data?.items) ? data.items.length : null
+                }));
+              } else {
+                await response.body?.cancel();
+              }
+            } catch (error) {
+              console.warn(label, error.name, error.cause?.code ?? "");
+            }
+          }
+          NODE
+      - name: Diagnose live market access (no snapshot writes)
+        env:
+          DRY_RUN: "1"
+          DIAGNOSTIC_LATEST: "1"
+        run: node scripts/update-state.mjs
+      - name: Verify snapshot files unchanged
+        if: always()
+        run: git diff --exit-code -- data/state.json data/meta.json
