@@ -12,7 +12,7 @@ function run(t, mode, target = "") {
   for (const dir of ["scripts", "data"]) mkdirSync(join(cwd, dir));
   copyFileSync(new URL("../scripts/update-state.mjs", import.meta.url), join(cwd, "scripts/update-state.mjs"));
   const state = { history: { "2026-09-23": { picks: [{ symkey: "old" }] } } };
-  if (!["noMA", "scan", "dry", "dryLatest", "once", "incomplete", "oldAggregate", "descending", "closeOnly"].includes(mode)) state.history["2026-12-08"] = { picks: [], circuit_breaker_triggered: true };
+  if (!["noMA", "scan", "dry", "dryLatest", "once", "incomplete", "oldAggregate", "descending", "closeOnly", "multiPage"].includes(mode)) state.history["2026-12-08"] = { picks: [], circuit_breaker_triggered: true };
   if (["once", "incomplete", "oldAggregate"].includes(mode)) {
     state.params = { min_turnover: 300000000 };
     state.history["2026-12-07"] = { picks: [{symkey:"600002.XSHG", buy_price:1}, {symkey:mode === "incomplete" ? "600001.XSHG" : "600003.XSHG", buy_price:1}] };
@@ -32,8 +32,11 @@ function run(t, mode, target = "") {
       const bar = ts => ({ ts_millis: ts, open:"1.00", high:"1.01", low:"0.99", close:"1.00" });
       if (request.pathname.endsWith("/daec/stocks")) {
         if (mode === "business") return Response.json({code:401, data:null});
-        const codes = mode === "duplicate" ? ["600001","600001","600001"] : ["600001","600002","600003"];
-        return Response.json({ code:200, data:{total_pages:1, items: codes.map(symbol => ({
+        const page = Number(request.searchParams.get("page"));
+        if (!page || request.searchParams.has("page_no")) throw Error("wrong gateway page parameter");
+        const codes = mode === "duplicate" ? ["600001","600001","600001"] :
+          page === 2 ? ["600004","600005","600006"] : ["600001","600002","600003"];
+        return Response.json({ code:200, data:{page:mode === "badPage" ? 2 : page,total_pages:mode === "multiPage" ? 2 : 1, items: codes.map(symbol => ({
           symbol:symbol+".SH", name:symbol, status:"Normal", st:false,
           ...bar(at), latest:mode === "badQuote" ? "" : mode === "closeOnly" ? undefined : "1.00"
         }))} });
@@ -60,7 +63,7 @@ function run(t, mode, target = "") {
 }
 
 for (const [mode, reason] of [["http", /HTTP 503/], ["empty", /empty ohlcs/], ["bad", /invalid otm/],
-  ["duplicate", /日期不一致/], ["stale", /stale/], ["noMA", /扫描行情覆盖不足/], ["override", /禁止/], ["business", /FTShare business code 401/], ["badQuote", /invalid OHLC/], ["early", /尚未到尾盘/], ["rate", /HTTP 429/]]) {
+  ["duplicate", /duplicate stock/], ["badPage", /分页返回错误页码/], ["stale", /stale/], ["noMA", /扫描行情覆盖不足/], ["override", /禁止/], ["business", /FTShare business code 401/], ["badQuote", /invalid OHLC/], ["early", /尚未到尾盘/], ["rate", /HTTP 429/]]) {
   test(mode + " preserves both snapshots", t => {
     const r = run(t, mode, mode === "override" ? "2026-09-25" : "");
     assert.equal(r.status, 1);
@@ -113,4 +116,11 @@ test("published aggregate verification is preserved without adjusting again", t 
   assert.equal(r.state.history["2026-12-07"].win_rate, 0);
   assert.equal(r.state.params.min_turnover, 300000000);
   assert.equal(r.state.history["2026-12-07"].picks[0].today_high, undefined);
+});
+
+test("distinct gateway pages are both scanned", t => {
+  const r = run(t, "multiPage");
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.meta.scan.candidateCount, 6);
+  assert.equal(r.meta.scan.usableCount, 5);
 });
