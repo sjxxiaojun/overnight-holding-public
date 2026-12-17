@@ -50,6 +50,9 @@ let rateLimited = false;
 async function safeApiCall(url) {
   if (rateLimited) return null;
   for (let attempt = 0; attempt < 3; attempt += 1) {
+    // Keep the free gateway below one request per second; stop on 429.
+    await new Promise(resolve => setTimeout(resolve, 1200));
+    if (rateLimited) return null;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 10000);
     try {
@@ -61,7 +64,11 @@ async function safeApiCall(url) {
       if (response.ok) return await response.json();
       console.warn(new URL(url).pathname, attempt + 1, "HTTP", response.status);
       await response.body?.cancel();
-      if (response.status === 429) { rateLimited = true; break; }
+      if (response.status === 429) {
+        rateLimited = true;
+        console.warn("FTShare rate limit; stopping run; retry-after", response.headers.get("retry-after") ?? "not provided");
+        break;
+      }
       if (response.status < 500 && ![408, 429].includes(response.status)) break;
     } catch (error) {
       console.warn(new URL(url).pathname, attempt + 1, error.name, error.cause?.code ?? "");
@@ -125,6 +132,7 @@ function movingAverage(bars, window) {
 }
 
 async function fetchOhlc(symkey, limit = 60, quoteBar = null) {
+  if (rateLimited) return null;
   // History stops before the dated quote, so an in-progress daily candle cannot
   // overwrite the actually observed OHLC or import future closing data.
   const until = quoteBar ? Date.parse(marketDateFromCandle(quoteBar) + "T00:00:00+08:00") - 1 : Date.now();
@@ -202,7 +210,7 @@ async function probeMarket() {
   const today = shanghaiDate(Date.now());
   const requested = process.env.TARGET_DATE || today;
   if (requested !== today) throw new Error("禁止用当前股票池回填其他日期");
-  await Promise.all(stocks.filter(stock => stock.quoteDate && (!stock.status || stock.status === "Normal")).slice(0, 5).map(async stock => {
+  await mapWithConcurrency(stocks.filter(stock => stock.quoteDate && (!stock.status || stock.status === "Normal")).slice(0, 5), 1, async stock => {
     const data = await fetchOhlc(stock.symkey, 60, stock.quoteBar);
     if (!data || data.ohlcs.length < 2 || marketDateFromCandle(data.ohlcs.at(-1)) !== stock.quoteDate) return;
     cache.set(stock.symkey, data);
@@ -213,7 +221,7 @@ async function probeMarket() {
     }
     const pair = `${last}/${prior}`;
     votes.set(pair, (votes.get(pair) || 0) + 1);
-  }));
+  });
   const winner = [...votes].sort((a, b) => b[1] - a[1])[0];
   if (!winner || winner[1] < 2 || winner[1] * 2 <= cache.size) {
     throw new Error("无法识别最新交易日：有效日线不足或日期不一致");
@@ -414,7 +422,7 @@ function pickAvoidList(filteredStocks) {
 
 async function scanToday(targetDate, params, quotes) {
   const candidates = quotes.stocks.filter((stock) => !stock.st && !stock.name.toUpperCase().includes("ST") && !stock.name.includes("退") && (!stock.status || stock.status === "Normal"));
-  const stockDataList = await mapWithConcurrency(candidates, 6, async (stock) => {
+  const stockDataList = await mapWithConcurrency(candidates, 1, async (stock) => {
     if (stock.quoteDate !== targetDate) return null;
     const ohlcData = quotes.cache.get(stock.symkey) ?? await fetchOhlc(stock.symkey, 60, stock.quoteBar);
     if (!ohlcData?.ohlcs || ohlcData.ohlcs.length < 10) return null;
