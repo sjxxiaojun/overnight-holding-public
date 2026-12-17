@@ -165,22 +165,26 @@ async function fetchOhlc(symkey, limit = 60, quoteBar = null) {
 
 async function fetchMarketQuotes() {
   const stocks = [];
+  const seen = new Set();
   for (const page of [1, 2]) {
     const payload = await safeApiCall(gatewayUrl("/api/v1/market/data/daec/stocks", {
-      order_by: "turnover desc", page_no: String(page), page_size: "75",
+      order_by: "turnover desc", page: String(page), page_size: "75",
       filter: '(ex_id = "XSHE" OR ex_id = "XSHG") AND (latest != null)',
     }));
     const data = gatewayData(payload);
     if (!Array.isArray(data?.items) || !data.items.length) {
       throw new Error("无法获取股票列表");
     }
+    if (data.page != null && Number(data.page) !== page) throw new Error("行情分页返回错误页码");
     const first = data.items[0];
-    console.warn("quote page", page, "count", data.items.length, "sample fields",
+    console.warn("quote page", page, "response page", data.page ?? null, "count", data.items.length, "sample fields",
       Object.keys(first ?? {}).sort().join(","), "timestamp", first?.ts_millis ?? null,
       "status", first?.status ?? null);
     for (const raw of data.items) {
       try {
         const symkey = normalizeSymbol(raw.symbol);
+        if (seen.has(symkey)) throw new Error("duplicate stock in quote pages");
+        seen.add(symkey);
         if (typeof raw.name !== "string" || !raw.name.trim()) throw new Error("invalid name");
         let quoteBar = null;
         let date = null;
@@ -192,12 +196,14 @@ async function fetchMarketQuotes() {
         }
         stocks.push({ symkey, name: raw.name, quoteBar, quoteDate: date, st: raw.st, status: raw.status });
       } catch (error) {
+        if (error.message === "duplicate stock in quote pages") throw error;
         console.warn("skipping malformed quote", error.message);
       }
     }
     if (Number.isInteger(data.total_pages) && page >= data.total_pages) break;
   }
-  return [...new Map(stocks.map(stock => [stock.symkey, stock])).values()];
+  console.warn("unique quote stocks", stocks.length);
+  return stocks;
 }
 
 async function probeMarket() {
