@@ -28,7 +28,14 @@ function round2(value) {
 }
 
 function marketDateFromCandle(candle) {
-  return new Date(candle.otm + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const raw = String(candle?.otm);
+  if (!/^(?:\d{10}|\d{13})$/.test(raw)) throw new Error("invalid otm");
+  const ms = Number(raw) * (raw.length === 10 ? 1000 : 1);
+  return shanghaiDate(ms);
+}
+
+function shanghaiDate(ms) {
+  return new Date(ms + 28800000).toISOString().slice(0, 10);
 }
 
 function historyDates(state) {
@@ -47,25 +54,64 @@ async function safeApiCall(url) {
         signal: controller.signal,
       });
       if (response.ok) return await response.json();
-    } catch {
-      // Retry below.
+      console.warn(new URL(url).pathname, attempt + 1, "HTTP", response.status);
+      await response.body?.cancel();
+      if (response.status < 500 && ![408, 429].includes(response.status)) break;
+    } catch (error) {
+      console.warn(new URL(url).pathname, attempt + 1, error.name, error.cause?.code ?? "");
     } finally {
       clearTimeout(timeout);
     }
-    await new Promise((resolve) => setTimeout(resolve, 700 + attempt * 300));
+    if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 700 + attempt * 300));
   }
   return null;
 }
 
-function fetchOhlc(symkey, limit = 60) {
-  return safeApiCall(`${BASE_URL}/app/api/v2/stocks/${symkey}/ohlcs?span=DAY1&limit=${limit}`);
+async function fetchOhlc(symkey, limit = 60) {
+  const data = await safeApiCall(`${BASE_URL}/app/api/v2/stocks/${encodeURIComponent(symkey)}/ohlcs?span=DAY1&limit=${limit}`);
+  if (!data) return null;
+  try {
+    if (!Array.isArray(data.ohlcs) || !data.ohlcs.length) throw new Error("missing/empty ohlcs");
+    const dates = data.ohlcs.map(marketDateFromCandle);
+    if (dates.some((d, i) => i && d <= dates[i - 1])) throw new Error("unordered candles");
+    return data;
+  } catch (error) {
+    console.warn(symkey, error.message);
+    return null;
+  }
 }
 
-async function fetchLatestTradingDate() {
-  const data = await fetchOhlc("601138.XSHG", 2);
-  const candles = data?.ohlcs ?? [];
-  if (!candles.length) return null;
-  return marketDateFromCandle(candles[candles.length - 1]);
+async function probeMarket() {
+  const diagnosticLatest = process.env.DRY_RUN === "1" && process.env.DIAGNOSTIC_LATEST === "1";
+  const quotes = await safeApiCall(`${BASE_URL}/app/api/v2/stocks?order_by=turnover%20desc&page_no=1&page_size=150`);
+  if (!Array.isArray(quotes?.stocks) || !quotes.stocks.length) throw new Error("无法获取股票列表");
+  const stocks = [...new Map(quotes.stocks.filter(s => s?.symkey && typeof s.name === "string")
+    .map(s => [s.symkey, s])).values()];
+  const cache = new Map();
+  const votes = new Map();
+  // Wall time is only a freshness guard. Never publish a guessed trading date.
+  const today = shanghaiDate(Date.now());
+  const requested = process.env.TARGET_DATE || today;
+  if (requested !== today) throw new Error("禁止用当前股票池回填其他日期");
+  await Promise.all(stocks.slice(0, 5).map(async stock => {
+    const data = await fetchOhlc(stock.symkey);
+    if (!data || data.ohlcs.length < 2) return;
+    cache.set(stock.symkey, data);
+    const [prior, last] = data.ohlcs.slice(-2).map(marketDateFromCandle);
+    const age = (Date.parse(today) - Date.parse(last)) / 86400000;
+    if (diagnosticLatest ? age < 0 || age > 10 : last !== requested) {
+      return console.warn(stock.symkey, "stale/future", last);
+    }
+    const pair = `${last}/${prior}`;
+    votes.set(pair, (votes.get(pair) || 0) + 1);
+  }));
+  const winner = [...votes].sort((a, b) => b[1] - a[1])[0];
+  if (!winner || winner[1] < 2 || winner[1] * 2 <= cache.size) {
+    throw new Error("无法识别最新交易日：有效日线不足或日期不一致");
+  }
+  const [targetDate, prior] = winner[0].split("/");
+  console.warn(`Confirmed date ${targetDate}, previous ${prior}, probes ${winner[1]}/${cache.size}`);
+  return { stocks, cache, prior, targetDate };
 }
 
 function previousRecordWithPicks(state, targetDate) {
@@ -79,17 +125,24 @@ function previousRecordWithPicks(state, targetDate) {
   return null;
 }
 
-async function verifyPreviousPicks(state, targetDate) {
+async function verifyPreviousPicks(state, targetDate, prior) {
   const previous = previousRecordWithPicks(state, targetDate);
   if (!previous) {
     return { verified: false, previousDate: null, total: 0, wins: 0, message: "没有可验证的前一日持仓数据。" };
   }
 
+  if (previous.date !== prior || (previous.record.verified_on && previous.record.verified_on !== targetDate)) {
+    return { verified: false, previousDate: previous.date, message: "非相邻交易日或已有验证，保留原记录" };
+  }
   const hasDetails = previous.record.picks.every((pick) => pick.reached_target != null && pick.today_high);
-  if (previous.record.verified_on === targetDate && hasDetails) {
+  if (previous.record.verified_on || Number.isFinite(previous.record.win_rate)) {
+    if (!hasDetails) return {
+      verified: false, previousDate: previous.date, message: "保留已发布的历史验证汇总",
+    };
     const wins = previous.record.picks.filter((pick) => pick.reached_target).length;
     return {
       verified: true,
+      newlyVerified: false,
       previousDate: previous.date,
       total: previous.record.picks.length,
       wins,
@@ -107,7 +160,7 @@ async function verifyPreviousPicks(state, targetDate) {
     const buyPrice = safeNumber(pick.buy_price);
     const data = await fetchOhlc(pick.symkey, 20);
     const candle = (data?.ohlcs ?? []).find((item) => marketDateFromCandle(item) === targetDate);
-    if (candle && buyPrice > 0) {
+    if (Number.isFinite(candle?.h) && candle.h > 0 && buyPrice > 0) {
       total += 1;
       const profit = (candle.h - buyPrice) / buyPrice;
       const passed = profit >= 0.02;
@@ -120,6 +173,7 @@ async function verifyPreviousPicks(state, targetDate) {
     verifiedPicks.push(nextPick);
   }
 
+  if (total !== previous.record.picks.length) throw new Error("验证行情不完整");
   if (total > 0) {
     previous.record.picks = verifiedPicks;
     previous.record.win_rate = wins / total;
@@ -128,6 +182,7 @@ async function verifyPreviousPicks(state, targetDate) {
 
   return {
     verified: total > 0,
+    newlyVerified: total > 0,
     previousDate: previous.date,
     total,
     wins,
@@ -136,12 +191,11 @@ async function verifyPreviousPicks(state, targetDate) {
   };
 }
 
-function optimizeParams(state) {
-  const dates = historyDates(state);
+function optimizeParams(state, verification) {
   state.params = { ...DEFAULT_PARAMS, ...(state.params || {}) };
-  if (!dates.length) return { modeSignal: "保持", params: state.params, previousDate: null };
+  if (!verification.newlyVerified) return { modeSignal: "保持", params: state.params, previousDate: null };
 
-  const lastDate = dates[dates.length - 1];
+  const lastDate = verification.previousDate;
   const lastWinRate = state.history[lastDate]?.win_rate;
   if (typeof lastWinRate !== "number" || !Number.isFinite(lastWinRate)) {
     return { modeSignal: "保持", params: state.params, previousDate: null };
@@ -247,17 +301,15 @@ function pickAvoidList(filteredStocks) {
   }));
 }
 
-async function scanToday(targetDate, params) {
-  const quotes = await safeApiCall(`${BASE_URL}/app/api/v2/stocks?order_by=turnover%20desc&page_no=1&page_size=150`);
-  if (!quotes?.stocks) throw new Error("无法获取股票列表");
-
+async function scanToday(targetDate, params, quotes) {
   const candidates = quotes.stocks.filter((stock) => !stock.name.toUpperCase().includes("ST") && !stock.name.includes("退"));
-  const stockDataList = await mapWithConcurrency(candidates, 30, async (stock) => {
-    const ohlcData = await fetchOhlc(stock.symkey, 60);
+  const stockDataList = await mapWithConcurrency(candidates, 6, async (stock) => {
+    const ohlcData = quotes.cache.get(stock.symkey) ?? await fetchOhlc(stock.symkey, 60);
     if (!ohlcData?.ohlcs || ohlcData.ohlcs.length < 10) return null;
     return { stock, ohlcData };
   });
 
+  let usable = 0;
   const scoredStocks = [];
   const filteredStocks = [];
 
@@ -266,10 +318,13 @@ async function scanToday(targetDate, params) {
     const ma10 = ohlcData.ma10 ?? [];
     const ma20 = ohlcData.ma20 ?? [];
     const todayIdx = ohlcs.findIndex((candle) => marketDateFromCandle(candle) === targetDate);
-    if (todayIdx < 1 || todayIdx >= ma10.length) continue;
+    if (todayIdx < 19 || todayIdx !== ohlcs.length - 1 || todayIdx >= ma10.length) continue;
 
     const today = ohlcs[todayIdx];
     const yesterday = ohlcs[todayIdx - 1];
+    if (![today.o, today.h, today.l, today.c, yesterday.c, ohlcs[todayIdx - 5].c,
+      ma10[todayIdx]?.p, ma20[todayIdx]?.p].every(x => Number.isFinite(x) && x > 0)) continue;
+    usable++;
     const changeRate = (today.c - yesterday.c) / yesterday.c;
     const amplitude = (today.h - today.l) / yesterday.c;
     const close5dAgo = ohlcs[Math.max(0, todayIdx - 5)].c;
@@ -333,6 +388,7 @@ async function scanToday(targetDate, params) {
     }
   }
 
+  if (usable < Math.max(2, Math.ceil(candidates.length / 2))) throw new Error("扫描行情覆盖不足");
   scoredStocks.sort((a, b) => b.score - a.score);
   const picks = scoredStocks.slice(0, 5).map((pick) => {
     const triggerLow = round2(pick.buy_price * 0.99);
@@ -356,6 +412,7 @@ async function scanToday(targetDate, params) {
     picks,
     avoid_buys: pickAvoidList(filteredStocks),
     candidateCount: candidates.length,
+    usableCount: usable,
     filteredCount: filteredStocks.length,
   };
 }
@@ -365,18 +422,23 @@ async function main() {
   state.params = { ...DEFAULT_PARAMS, ...(state.params || {}) };
   state.history = state.history || {};
 
-  const targetDate = process.env.TARGET_DATE || (await fetchLatestTradingDate());
-  if (!targetDate) throw new Error("无法识别最新交易日");
+  const market = await probeMarket();
+  const { targetDate, prior } = market;
+  if (historyDates(state).at(-1) > targetDate) throw new Error("拒绝回退快照");
 
-  const verification = await verifyPreviousPicks(state, targetDate);
-  const optimization = optimizeParams(state);
+  const verification = await verifyPreviousPicks(state, targetDate, prior);
+  const optimization = optimizeParams(state, verification);
   const existingToday = state.history[targetDate];
   const forceScan = process.env.FORCE_SCAN === "1";
+  if (forceScan && existingToday?.circuit_breaker_triggered) {
+    throw new Error("拒绝覆盖已记录的熔断空仓");
+  }
   let scan = null;
 
-  if (forceScan || !Array.isArray(existingToday?.picks) || existingToday.picks.length === 0) {
-    scan = await scanToday(targetDate, optimization.params);
+  if (forceScan || !Array.isArray(existingToday?.picks)) {
+    scan = await scanToday(targetDate, optimization.params, market);
     state.history[targetDate] = {
+      ...existingToday,
       picks: scan.picks,
       avoid_buys: scan.avoid_buys,
     };
@@ -385,6 +447,7 @@ async function main() {
   const meta = {
     generatedAt: new Date().toISOString(),
     source: "github-actions",
+    strategy: "legacy-public-js",
     targetDate,
     verification,
     optimization,
@@ -393,11 +456,17 @@ async function main() {
           picks: scan.picks.map((pick) => `${pick.name}(${pick.symkey})`),
           avoidCount: scan.avoid_buys.length,
           candidateCount: scan.candidateCount,
+          usableCount: scan.usableCount,
           filteredCount: scan.filteredCount,
         }
       : { skipped: true, reason: "目标交易日已有持仓快照" },
   };
 
+  if (process.env.DRY_RUN === "1") {
+    console.log(JSON.stringify({ dryRun: true, targetDate, strategy: meta.strategy,
+      candidates: scan?.candidateCount, usable: scan?.usableCount, verified: verification.verified }));
+    return;
+  }
   await writeFile(STATE_PATH, `${JSON.stringify(state, null, 2)}\n`);
   await writeFile(META_PATH, `${JSON.stringify(meta, null, 2)}\n`);
   console.log(JSON.stringify(meta, null, 2));
