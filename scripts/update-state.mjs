@@ -1,9 +1,10 @@
 import { readFile, writeFile } from "node:fs/promises";
 
-const BASE_URL = "https://market.ft.tech";
+const BASE_URL = "https://market.ft.tech/gateway";
 const HEADERS = {
   "X-Client-Name": "ft-claw",
   "Content-Type": "application/json",
+  ...(process.env.FTSHARE_API_KEY ? { FTSHARE_API_KEY: process.env.FTSHARE_API_KEY } : {}),
 };
 
 const STATE_PATH = new URL("../data/state.json", import.meta.url);
@@ -44,7 +45,10 @@ function historyDates(state) {
     .sort((a, b) => a.localeCompare(b));
 }
 
+let rateLimited = false;
+
 async function safeApiCall(url) {
+  if (rateLimited) return null;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 10000);
@@ -52,10 +56,12 @@ async function safeApiCall(url) {
       const response = await fetch(url, {
         headers: HEADERS,
         signal: controller.signal,
+        redirect: "error",
       });
       if (response.ok) return await response.json();
       console.warn(new URL(url).pathname, attempt + 1, "HTTP", response.status);
       await response.body?.cancel();
+      if (response.status === 429) { rateLimited = true; break; }
       if (response.status < 500 && ![408, 429].includes(response.status)) break;
     } catch (error) {
       console.warn(new URL(url).pathname, attempt + 1, error.name, error.cause?.code ?? "");
@@ -67,26 +73,113 @@ async function safeApiCall(url) {
   return null;
 }
 
-async function fetchOhlc(symkey, limit = 60) {
-  const data = await safeApiCall(`${BASE_URL}/app/api/v2/stocks/${encodeURIComponent(symkey)}/ohlcs?span=DAY1&limit=${limit}`);
-  if (!data) return null;
+function gatewayUrl(path, params) {
+  return `${BASE_URL}${path}?${new URLSearchParams(params)}`;
+}
+
+function gatewayData(payload) {
+  if (Array.isArray(payload)) return payload; // documented legacy bare array
+  if (payload?.code === 200) return payload.data;
+  if (payload) console.warn("FTShare business code", typeof payload.code === "number" ? payload.code : "invalid");
+  return null;
+}
+
+function normalizeSymbol(symbol) {
+  const m = /^(\d{6})\.(SH|SZ|BJ|XSHG|XSHE|BJSE)$/.exec(symbol ?? "");
+  if (!m) throw new Error("invalid symbol");
+  return `${m[1]}.${{SH:"XSHG", SZ:"XSHE", BJ:"BJSE"}[m[2]] ?? m[2]}`;
+}
+
+function positivePrice(value) {
+  if (typeof value === "string" && !/^\d+(?:\.\d+)?$/.test(value)) return NaN;
+  if (typeof value !== "string" && typeof value !== "number") return NaN;
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : NaN;
+}
+
+function normalizeBar(raw, quote = false) {
+  const bar = { otm: raw?.ts_millis, o: positivePrice(raw?.open), h: positivePrice(raw?.high),
+    l: positivePrice(raw?.low), c: positivePrice(quote ? raw?.latest : raw?.close) };
+  marketDateFromCandle(bar); // require a real timestamp, no date inference
+  if (String(bar.otm).length !== 13 || Number(bar.otm) > Date.now() ||
+      ![bar.o, bar.h, bar.l, bar.c].every(Number.isFinite) ||
+      bar.l > Math.min(bar.o, bar.c) || bar.h < Math.max(bar.o, bar.c)) {
+    throw new Error("invalid OHLC or future time");
+  }
+  return bar;
+}
+
+function movingAverage(bars, window) {
+  return bars.map((_, i) => i + 1 < window ? null : {
+    p: bars.slice(i + 1 - window, i + 1).reduce((sum, bar) => sum + bar.c, 0) / window,
+  });
+}
+
+async function fetchOhlc(symkey, limit = 60, quoteBar = null) {
+  // History stops before the dated quote, so an in-progress daily candle cannot
+  // overwrite the actually observed OHLC or import future closing data.
+  const until = quoteBar ? Date.parse(marketDateFromCandle(quoteBar) + "T00:00:00+08:00") - 1 : Date.now();
+  const payload = await safeApiCall(gatewayUrl("/api/v1/market/data/stock-candlesticks", {
+    symbol: symkey, interval_unit: "day", until_ts_millis: String(until), limit: String(limit),
+  }));
+  const raw = gatewayData(payload);
   try {
-    if (!Array.isArray(data.ohlcs) || !data.ohlcs.length) throw new Error("missing/empty ohlcs");
-    const dates = data.ohlcs.map(marketDateFromCandle);
-    if (dates.some((d, i) => i && d <= dates[i - 1])) throw new Error("unordered candles");
-    return data;
+    if (!Array.isArray(raw) || !raw.length) throw new Error("missing/empty ohlcs");
+    let bars = raw.map(item => normalizeBar(item)).sort((a, b) => Number(a.otm) - Number(b.otm));
+    if (bars.some(bar => Number(bar.otm) > until)) throw new Error("history exceeds requested time");
+    const dates = bars.map(marketDateFromCandle);
+    if (dates.some((d, i) => i && d <= dates[i - 1])) throw new Error("duplicate candle dates");
+    // The timestamped free quote contains the actually observed current partial bar.
+    if (quoteBar) {
+      const date = marketDateFromCandle(quoteBar);
+      if (date >= dates.at(-1)) {
+        bars = bars.filter(bar => marketDateFromCandle(bar) < date);
+        bars.push(quoteBar);
+      } else {
+        throw new Error("quote older than latest candle");
+      }
+    }
+    return { ohlcs: bars, ma10: movingAverage(bars, 10), ma20: movingAverage(bars, 20) };
   } catch (error) {
     console.warn(symkey, error.message);
     return null;
   }
 }
 
+async function fetchMarketQuotes() {
+  const stocks = [];
+  for (const page of [1, 2]) {
+    const payload = await safeApiCall(gatewayUrl("/api/v1/market/data/daec/stocks", {
+      order_by: "turnover desc", page_no: String(page), page_size: "75",
+    }));
+    const data = gatewayData(payload);
+    if (!Array.isArray(data?.items) || !data.items.length) {
+      throw new Error("无法获取股票列表");
+    }
+    for (const raw of data.items) {
+      try {
+        const symkey = normalizeSymbol(raw.symbol);
+        if (typeof raw.name !== "string" || !raw.name.trim()) throw new Error("invalid name");
+        let quoteBar = null;
+        try {
+          quoteBar = normalizeBar(raw, true);
+        } catch (error) {
+          console.warn(symkey, "quote", error.message);
+        }
+        stocks.push({ symkey, name: raw.name, quoteBar, st: raw.st, status: raw.status });
+      } catch (error) {
+        console.warn("skipping malformed quote", error.message);
+      }
+    }
+    if (Number.isInteger(data.total_pages) && page >= data.total_pages) break;
+  }
+  return [...new Map(stocks.map(stock => [stock.symkey, stock])).values()];
+}
+
 async function probeMarket() {
   const diagnosticLatest = process.env.DRY_RUN === "1" && process.env.DIAGNOSTIC_LATEST === "1";
-  const quotes = await safeApiCall(`${BASE_URL}/app/api/v2/stocks?order_by=turnover%20desc&page_no=1&page_size=150`);
-  if (!Array.isArray(quotes?.stocks) || !quotes.stocks.length) throw new Error("无法获取股票列表");
-  const stocks = [...new Map(quotes.stocks.filter(s => s?.symkey && typeof s.name === "string")
-    .map(s => [s.symkey, s])).values()];
+  const stocks = await fetchMarketQuotes();
+  if (!stocks.length) throw new Error("无法获取股票列表");
   const cache = new Map();
   const votes = new Map();
   // Wall time is only a freshness guard. Never publish a guessed trading date.
@@ -94,7 +187,8 @@ async function probeMarket() {
   const requested = process.env.TARGET_DATE || today;
   if (requested !== today) throw new Error("禁止用当前股票池回填其他日期");
   await Promise.all(stocks.slice(0, 5).map(async stock => {
-    const data = await fetchOhlc(stock.symkey);
+    if (!stock.quoteBar) return;
+    const data = await fetchOhlc(stock.symkey, 60, stock.quoteBar);
     if (!data || data.ohlcs.length < 2) return;
     cache.set(stock.symkey, data);
     const [prior, last] = data.ohlcs.slice(-2).map(marketDateFromCandle);
@@ -125,7 +219,7 @@ function previousRecordWithPicks(state, targetDate) {
   return null;
 }
 
-async function verifyPreviousPicks(state, targetDate, prior) {
+async function verifyPreviousPicks(state, targetDate, prior, market) {
   const previous = previousRecordWithPicks(state, targetDate);
   if (!previous) {
     return { verified: false, previousDate: null, total: 0, wins: 0, message: "没有可验证的前一日持仓数据。" };
@@ -158,7 +252,9 @@ async function verifyPreviousPicks(state, targetDate, prior) {
   for (const pick of previous.record.picks) {
     const nextPick = { ...pick };
     const buyPrice = safeNumber(pick.buy_price);
-    const data = await fetchOhlc(pick.symkey, 20);
+    const code = normalizeSymbol(pick.symkey);
+    const quote = market.stocks.find(stock => stock.symkey === code);
+    const data = market.cache.get(code) ?? await fetchOhlc(code, 20, quote?.quoteBar);
     const candle = (data?.ohlcs ?? []).find((item) => marketDateFromCandle(item) === targetDate);
     if (Number.isFinite(candle?.h) && candle.h > 0 && buyPrice > 0) {
       total += 1;
@@ -302,9 +398,10 @@ function pickAvoidList(filteredStocks) {
 }
 
 async function scanToday(targetDate, params, quotes) {
-  const candidates = quotes.stocks.filter((stock) => !stock.name.toUpperCase().includes("ST") && !stock.name.includes("退"));
+  const candidates = quotes.stocks.filter((stock) => !stock.st && !stock.name.toUpperCase().includes("ST") && !stock.name.includes("退") && (!stock.status || stock.status === "Normal"));
   const stockDataList = await mapWithConcurrency(candidates, 6, async (stock) => {
-    const ohlcData = quotes.cache.get(stock.symkey) ?? await fetchOhlc(stock.symkey, 60);
+    if (!stock.quoteBar || marketDateFromCandle(stock.quoteBar) !== targetDate) return null;
+    const ohlcData = quotes.cache.get(stock.symkey) ?? await fetchOhlc(stock.symkey, 60, stock.quoteBar);
     if (!ohlcData?.ohlcs || ohlcData.ohlcs.length < 10) return null;
     return { stock, ohlcData };
   });
@@ -388,6 +485,7 @@ async function scanToday(targetDate, params, quotes) {
     }
   }
 
+  if (rateLimited) throw new Error("行情接口限流，停止发布");
   if (usable < Math.max(2, Math.ceil(candidates.length / 2))) throw new Error("扫描行情覆盖不足");
   scoredStocks.sort((a, b) => b.score - a.score);
   const picks = scoredStocks.slice(0, 5).map((pick) => {
@@ -424,9 +522,13 @@ async function main() {
 
   const market = await probeMarket();
   const { targetDate, prior } = market;
+  if (process.env.DRY_RUN !== "1") {
+    const cutoff = Date.parse(targetDate + "T14:45:00+08:00");
+    if (Date.now() < cutoff) throw new Error("尚未到尾盘更新时点");
+  }
   if (historyDates(state).at(-1) > targetDate) throw new Error("拒绝回退快照");
 
-  const verification = await verifyPreviousPicks(state, targetDate, prior);
+  const verification = await verifyPreviousPicks(state, targetDate, prior, market);
   const optimization = optimizeParams(state, verification);
   const existingToday = state.history[targetDate];
   const forceScan = process.env.FORCE_SCAN === "1";
@@ -447,6 +549,7 @@ async function main() {
   const meta = {
     generatedAt: new Date().toISOString(),
     source: "github-actions",
+    marketProvider: "ftshare-gateway",
     strategy: "legacy-public-js",
     targetDate,
     verification,
