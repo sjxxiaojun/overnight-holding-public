@@ -12,10 +12,10 @@ function run(t, mode, target = "") {
   for (const dir of ["scripts", "data"]) mkdirSync(join(cwd, dir));
   copyFileSync(new URL("../scripts/update-state.mjs", import.meta.url), join(cwd, "scripts/update-state.mjs"));
   const state = { history: { "2026-09-23": { picks: [{ symkey: "old" }] } } };
-  if (!["noMA", "scan", "dry", "dryLatest", "once", "incomplete", "oldAggregate"].includes(mode)) state.history["2026-12-08"] = { picks: [], circuit_breaker_triggered: true };
+  if (!["noMA", "scan", "dry", "dryLatest", "once", "incomplete", "oldAggregate", "descending"].includes(mode)) state.history["2026-12-08"] = { picks: [], circuit_breaker_triggered: true };
   if (["once", "incomplete", "oldAggregate"].includes(mode)) {
     state.params = { min_turnover: 300000000 };
-    state.history["2026-12-07"] = { picks: [{symkey:"B", buy_price:1}, {symkey:mode === "incomplete" ? "A" : "C", buy_price:1}] };
+    state.history["2026-12-07"] = { picks: [{symkey:"600002.XSHG", buy_price:1}, {symkey:mode === "incomplete" ? "600001.XSHG" : "600003.XSHG", buy_price:1}] };
     if (mode === "oldAggregate") Object.assign(state.history["2026-12-07"], { win_rate:0, verified_on:"2026-12-08" });
   }
   const original = JSON.stringify(state);
@@ -23,22 +23,30 @@ function run(t, mode, target = "") {
   writeFileSync(join(cwd, "data/meta.json"), "{}");
   writeFileSync(join(cwd, "stub.mjs"), `
     const mode = process.env.MODE;
-    Date.now = () => Date.parse("2026-12-07T20:00:00Z");
+    Date.now = () => Date.parse(mode === "early" ? "2026-12-08T02:00:00Z" : "2026-12-08T06:46:00Z");
     globalThis.setTimeout = (fn, ms) => { if (ms < 5000) queueMicrotask(fn); };
     globalThis.fetch = async url => {
-      if (url.includes("stocks?")) return Response.json({ stocks: [...(mode === "duplicate" ? "AAA" : "ABC")].map(symkey => ({symkey, name:symkey})) });
-      if (mode === "http" || url.includes("/A/")) return new Response("", { status: 503 });
-      if (mode === "empty") return Response.json({ohlcs:[]});
-      if (mode === "bad") return Response.json({ohlcs:[{otm:"bad"}]});
-      const dates = Array.from({length:20}, (_,i) => Date.now() - (19-i+(["stale", "dryLatest", "latestWithoutDry"].includes(mode) ? 1 : 0))*86400000);
-      const ohlcs = dates.map(ms => ({otm: url.includes("/B/") ? String(ms/1000) : ms}));
-      if (["scan","dry","dryLatest","once","incomplete","oldAggregate"].includes(mode)) {
-        // Dimensionless unit fixtures solely for exercising the scan path.
-        for (const bar of ohlcs) Object.assign(bar, {o:1,h:1,l:1,c:1});
-        const ma = dates.map(() => ({p:1}));
-        return Response.json({ohlcs, ma10:ma, ma20:ma});
+      const request = new URL(url);
+      const shifted = ["stale", "dryLatest", "latestWithoutDry"].includes(mode) ? 1 : 0;
+      const at = Date.now() - shifted * 86400000;
+      const bar = ts => ({ ts_millis: ts, open:"1.00", high:"1.01", low:"0.99", close:"1.00" });
+      if (request.pathname.endsWith("/daec/stocks")) {
+        if (mode === "business") return Response.json({code:401, data:null});
+        const codes = mode === "duplicate" ? ["600001","600001","600001"] : ["600001","600002","600003"];
+        return Response.json({ code:200, data:{total_pages:1, items: codes.map(symbol => ({
+          symbol:symbol+".SH", name:symbol, status:"Normal", st:false,
+          ...bar(at), latest:mode === "badQuote" ? "" : "1.00"
+        }))} });
       }
-      return Response.json({ohlcs});
+      if (!request.pathname.endsWith("/stock-candlesticks")) throw Error("unexpected endpoint");
+      if (mode === "rate") return new Response("", {status:429});
+      if (mode === "http" || request.searchParams.get("symbol") === "600001.XSHG") return new Response("", { status: 503 });
+      if (mode === "empty") return Response.json({code:200,data:[]});
+      if (mode === "bad") return Response.json({code:200,data:[{ts_millis:"bad"}]});
+      const count = mode === "noMA" ? 2 : 20;
+      const data = Array.from({length:count}, (_,i) => bar(at - (count-i)*86400000));
+      // The latest quote is separate. Historical responses may be descending.
+      return Response.json({code:200,data:mode === "descending" ? data.reverse() : data});
     };
   `);
   const result = spawnSync(process.execPath, ["--import", "./stub.mjs", "scripts/update-state.mjs"],
@@ -52,14 +60,14 @@ function run(t, mode, target = "") {
 }
 
 for (const [mode, reason] of [["http", /HTTP 503/], ["empty", /empty ohlcs/], ["bad", /invalid otm/],
-  ["duplicate", /日期不一致/], ["stale", /stale/], ["noMA", /扫描行情覆盖不足/], ["override", /禁止/]]) {
+  ["duplicate", /日期不一致/], ["stale", /stale/], ["noMA", /扫描行情覆盖不足/], ["override", /禁止/], ["business", /FTShare business code 401/], ["badQuote", /invalid OHLC/], ["early", /尚未到尾盘/], ["rate", /HTTP 429/]]) {
   test(mode + " preserves both snapshots", t => {
     const r = run(t, mode, mode === "override" ? "2026-09-25" : "");
     assert.equal(r.status, 1);
     assert.match(r.stderr, reason);
   });
 }
-for (const mode of ["existing", "scan"]) {
+for (const mode of ["existing", "scan", "descending"]) {
   test(mode + " tolerates first probe outage and skips non-adjacent verification", t => {
     const r = run(t, mode);
     assert.equal(r.status, 0, r.stderr);
