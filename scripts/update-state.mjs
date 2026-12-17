@@ -151,11 +151,16 @@ async function fetchMarketQuotes() {
   for (const page of [1, 2]) {
     const payload = await safeApiCall(gatewayUrl("/api/v1/market/data/daec/stocks", {
       order_by: "turnover desc", page_no: String(page), page_size: "75",
+      filter: '(ex_id = "XSHE" OR ex_id = "XSHG") AND (latest != null)',
     }));
     const data = gatewayData(payload);
     if (!Array.isArray(data?.items) || !data.items.length) {
       throw new Error("无法获取股票列表");
     }
+    const first = data.items[0];
+    console.warn("quote page", page, "count", data.items.length, "sample fields",
+      Object.keys(first ?? {}).sort().join(","), "timestamp", first?.ts_millis ?? null,
+      "status", first?.status ?? null);
     for (const raw of data.items) {
       try {
         const symkey = normalizeSymbol(raw.symbol);
@@ -186,7 +191,7 @@ async function probeMarket() {
   const today = shanghaiDate(Date.now());
   const requested = process.env.TARGET_DATE || today;
   if (requested !== today) throw new Error("禁止用当前股票池回填其他日期");
-  await Promise.all(stocks.slice(0, 5).map(async stock => {
+  await Promise.all(stocks.filter(stock => stock.quoteBar && (!stock.status || stock.status === "Normal")).slice(0, 5).map(async stock => {
     if (!stock.quoteBar) return;
     const data = await fetchOhlc(stock.symkey, 60, stock.quoteBar);
     if (!data || data.ohlcs.length < 2) return;
