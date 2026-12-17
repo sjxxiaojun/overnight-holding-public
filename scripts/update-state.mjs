@@ -97,9 +97,18 @@ function positivePrice(value) {
   return Number.isFinite(n) && n > 0 ? n : NaN;
 }
 
+function quoteDate(raw) {
+  const ts = raw?.ts_millis;
+  if (!/^\d{13}$/.test(String(ts)) || Number(ts) > Date.now()) throw new Error("invalid quote timestamp");
+  return marketDateFromCandle({ otm: ts });
+}
+
 function normalizeBar(raw, quote = false) {
+  const price = quote ? raw?.latest ?? (
+    Number(raw.ts_millis) >= Date.parse(quoteDate(raw) + "T15:00:00+08:00") ? raw.close : undefined
+  ) : raw?.close;
   const bar = { otm: raw?.ts_millis, o: positivePrice(raw?.open), h: positivePrice(raw?.high),
-    l: positivePrice(raw?.low), c: positivePrice(quote ? raw?.latest : raw?.close) };
+    l: positivePrice(raw?.low), c: positivePrice(price) };
   marketDateFromCandle(bar); // require a real timestamp, no date inference
   if (String(bar.otm).length !== 13 || Number(bar.otm) > Date.now() ||
       ![bar.o, bar.h, bar.l, bar.c].every(Number.isFinite) ||
@@ -166,12 +175,14 @@ async function fetchMarketQuotes() {
         const symkey = normalizeSymbol(raw.symbol);
         if (typeof raw.name !== "string" || !raw.name.trim()) throw new Error("invalid name");
         let quoteBar = null;
+        let date = null;
         try {
+          date = quoteDate(raw);
           quoteBar = normalizeBar(raw, true);
         } catch (error) {
           console.warn(symkey, "quote", error.message);
         }
-        stocks.push({ symkey, name: raw.name, quoteBar, st: raw.st, status: raw.status });
+        stocks.push({ symkey, name: raw.name, quoteBar, quoteDate: date, st: raw.st, status: raw.status });
       } catch (error) {
         console.warn("skipping malformed quote", error.message);
       }
@@ -191,10 +202,9 @@ async function probeMarket() {
   const today = shanghaiDate(Date.now());
   const requested = process.env.TARGET_DATE || today;
   if (requested !== today) throw new Error("禁止用当前股票池回填其他日期");
-  await Promise.all(stocks.filter(stock => stock.quoteBar && (!stock.status || stock.status === "Normal")).slice(0, 5).map(async stock => {
-    if (!stock.quoteBar) return;
+  await Promise.all(stocks.filter(stock => stock.quoteDate && (!stock.status || stock.status === "Normal")).slice(0, 5).map(async stock => {
     const data = await fetchOhlc(stock.symkey, 60, stock.quoteBar);
-    if (!data || data.ohlcs.length < 2) return;
+    if (!data || data.ohlcs.length < 2 || marketDateFromCandle(data.ohlcs.at(-1)) !== stock.quoteDate) return;
     cache.set(stock.symkey, data);
     const [prior, last] = data.ohlcs.slice(-2).map(marketDateFromCandle);
     const age = (Date.parse(today) - Date.parse(last)) / 86400000;
@@ -405,7 +415,7 @@ function pickAvoidList(filteredStocks) {
 async function scanToday(targetDate, params, quotes) {
   const candidates = quotes.stocks.filter((stock) => !stock.st && !stock.name.toUpperCase().includes("ST") && !stock.name.includes("退") && (!stock.status || stock.status === "Normal"));
   const stockDataList = await mapWithConcurrency(candidates, 6, async (stock) => {
-    if (!stock.quoteBar || marketDateFromCandle(stock.quoteBar) !== targetDate) return null;
+    if (stock.quoteDate !== targetDate) return null;
     const ohlcData = quotes.cache.get(stock.symkey) ?? await fetchOhlc(stock.symkey, 60, stock.quoteBar);
     if (!ohlcData?.ohlcs || ohlcData.ohlcs.length < 10) return null;
     return { stock, ohlcData };
@@ -421,6 +431,7 @@ async function scanToday(targetDate, params, quotes) {
     const ma20 = ohlcData.ma20 ?? [];
     const todayIdx = ohlcs.findIndex((candle) => marketDateFromCandle(candle) === targetDate);
     if (todayIdx < 19 || todayIdx !== ohlcs.length - 1 || todayIdx >= ma10.length) continue;
+    if (process.env.DRY_RUN !== "1" && Number(ohlcs[todayIdx].otm) < Date.parse(targetDate + "T14:30:00+08:00")) continue;
 
     const today = ohlcs[todayIdx];
     const yesterday = ohlcs[todayIdx - 1];
