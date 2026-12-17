@@ -35,14 +35,26 @@ jobs:
           const routes = [
             ["legacy original benchmark", "/app/api/v2/stocks/601138.XSHG/ohlcs?span=DAY1&limit=2"],
             ["current documented daily K-line (no API key)", "/gateway/api/v1/market/data/stock-candlesticks?" +
-              new URLSearchParams({symbol:"601138.SH", interval_unit:"day", until_ts_millis:String(Date.now()), limit:"2"})]
+              new URLSearchParams({symbol:"601138.SH", interval_unit:"day", until_ts_millis:String(Date.now()), limit:"2"})],
+            ["current documented quote list (no API key)", "/gateway/api/v1/market/data/daec/stocks?" +
+              new URLSearchParams({order_by:"turnover desc", page_no:"1", page_size:"2"})]
           ];
           for (const [label, path] of routes) {
             try {
               const response = await fetch(origin + path, {headers:{"X-Client-Name":"ft-claw","Content-Type":"application/json"},
                 signal:AbortSignal.timeout(15000), redirect:"manual"});
               console.log(label, "HTTP", response.status, "content-type", response.headers.get("content-type"));
-              await response.body?.cancel();
+              if (response.headers.get("content-type")?.includes("application/json")) {
+                const payload = await response.json();
+                const data = payload?.data;
+                console.log(label, "envelope", JSON.stringify({
+                  code: typeof payload?.code === "number" ? payload.code : String(payload?.code ?? ""),
+                  dataKind: Array.isArray(data) ? "array" : data === null ? "null" : typeof data,
+                  itemCount: Array.isArray(data) ? data.length : Array.isArray(data?.items) ? data.items.length : null
+                }));
+              } else {
+                await response.body?.cancel();
+              }
             } catch (error) {
               console.warn(label, error.name, error.cause?.code ?? "");
             }
