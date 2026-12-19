@@ -1,21 +1,22 @@
-// Small independent connectivity probe. No FTShare quota, no snapshots.
-const routes = {
-  rank: 'https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData?page=1&num=75&sort=amount&asc=0&node=hs_a&symbol=&_s_r_a=page',
-  quote: 'https://qt.gtimg.cn/q=sh600519,sz000001,sz300750,sh688981',
-  tencent: 'https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=sh600519,day,,,60,',
-  sina: 'https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData?symbol=sh600519&scale=240&ma=no&datalen=60'
-};
-for (const [name, url] of Object.entries(routes)) {
-  try {
-    const r = await fetch(url, {signal:AbortSignal.timeout(15000),redirect:'error'});
-    if (!r.ok) throw Error('HTTP '+r.status);
-    const data = name==='quote' ? (await r.text()).trim().split('\n') : await r.json();
-    const list = name==='tencent' ? data.data.sh600519.day : data;
-    console.log(name, list.length, name==='quote' ? list[0].split('~')[30] :
-      name==='tencent' ? list.at(-1)[0] : name==='sina' ? list.at(-1).day : list[0].ticktime);
-    if (!Array.isArray(list) || !list.length) throw Error('empty');
-  } catch(e) {
-    console.error(name, e.cause?.code ?? e.message);
-    process.exitCode=1;
-  }
+import assert from "node:assert/strict";
+import { Market, marketDateFromCandle } from "./market.mjs";
+import { main } from "./update-state.mjs";
+
+process.env.DRY_RUN="1";
+process.env.DIAGNOSTIC_LATEST="1";
+const feed=new Market({skipFT:true});
+await main(feed);
+const keys=Object.keys(feed.memory.rows);
+assert.ok(keys.length>=143);
+// Use the market date observed from quotes, never tomorrow's daily candle.
+let compared=0;
+for(const key of keys.filter((_,i)=>i%10===0)) {
+  const entry=feed.cached(key);
+  if(entry.src!=="tx") continue;
+  const other=await feed.history("sina",key,feed.health.day);
+  const values=rows=>rows.slice(-19).map(b=>[marketDateFromCandle(b),b.o,b.h,b.l,b.c]);
+  assert.deepEqual(values(entry.bars),values(other));
+  compared++;
 }
+console.log("history cross-checks",compared);
+assert.ok(compared>=10);
