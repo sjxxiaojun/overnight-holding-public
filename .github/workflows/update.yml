@@ -2,40 +2,129 @@ name: Update overnight holding snapshot
 
 on:
   workflow_dispatch:
+    inputs:
+      diagnostic:
+        description: "Read-only check using latest available quotes (uncheck to publish today)"
+        required: true
+        default: true
+        type: boolean
   schedule:
-    - cron: "45 6 * * 1-5"
+    - cron: "45 6 * * 1,2,3,4,5"
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: overnight-snapshot-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  update:
+  check:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - run: node --test test/update-state.test.mjs
+      - name: Probe live market without publishing
+        if: inputs.diagnostic
+        env:
+          DRY_RUN: "1"
+          DIAGNOSTIC_LATEST: "1"
+        run: node scripts/update-state.mjs
+      - name: Check tracked snapshots for changes
+        if: always()
+        run: git diff --exit-code HEAD -- data/state.json data/meta.json
+
+  update:
+    needs: check
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.diagnostic == false))
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      snapshot: ${{ steps.commit.outputs.snapshot }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Require tested updater
+        run: git diff --exit-code "$GITHUB_SHA" HEAD -- scripts/ test/ .github/workflows/update.yml
       - name: Update snapshot
         run: node scripts/update-state.mjs
-      - name: Commit updated snapshot
+      - name: Validate latest date, picks and guard against history loss
         run: |
-          if ! git diff --quiet -- data/state.json data/meta.json; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add data/state.json data/meta.json
-            printf '%s\n' \
-              'Refresh public overnight snapshot from market data' \
-              '' \
-              'The public GitHub Pages site is static, so the scheduled job commits the generated snapshot after the updater verifies prior picks and scans the latest trading day.' \
-              '' \
-              'Constraint: GitHub Pages cannot run server-side refresh logic' \
-              'Confidence: high' \
-              'Scope-risk: narrow' \
-              'Tested: node scripts/update-state.mjs' \
-              > /tmp/commit-message.txt
-            git commit -F /tmp/commit-message.txt
-            git push
-          else
-            echo "No snapshot changes."
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          import { execFileSync } from 'node:child_process';
+          const previous = JSON.parse(execFileSync('git', ['show', 'HEAD:data/state.json'], {maxBuffer: 16777216})).history;
+          const { history } = JSON.parse(readFileSync('data/state.json'));
+          const meta = JSON.parse(readFileSync('data/meta.json'));
+          const date = meta.targetDate;
+          assert.equal(date, new Date().toLocaleDateString('sv-SE', {timeZone:'Asia/Shanghai'}));
+          assert.equal(date, Object.keys(history).sort().at(-1));
+          assert.equal(meta.source, 'github-actions');
+          assert.ok(Date.parse(meta.generatedAt) >= Date.parse(date+'T14:45:00+08:00'));
+          for (const key of Object.keys(previous)) assert.ok(Object.hasOwn(history,key), key);
+          const picks = history[date].picks;
+          assert.ok(Array.isArray(picks));
+          if (meta.scan.skipped) assert.deepEqual(picks, previous[date].picks);
+          else assert.deepEqual(meta.scan.picks, picks.map(p => p.name+'('+p.symkey+')'));
+          NODE
+      - name: Commit only verified snapshots
+        id: commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- data/state.json data/meta.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Refresh verified overnight market snapshot"
+            git push origin HEAD:main
           fi
+          echo "snapshot=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: update
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.update.outputs.snapshot }}
+          persist-credentials: false
+      - name: Request Pages build from the configured branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds"
+      - name: Verify both published files against the pushed commit
+        run: |
+          base="https://sjxxiaojun.github.io/overnight-holding-public/data"
+          for attempt in {1..30}; do
+            ok=true
+            for file in meta.json state.json; do
+              if ! curl -fsS --max-time 12 "$base/$file?sha=$(git rev-parse HEAD)&try=$attempt" -o "$RUNNER_TEMP/$file" ||
+                 ! cmp -s "data/$file" "$RUNNER_TEMP/$file"; then
+                ok=false
+                break
+              fi
+            done
+            if [[ "$ok" == true ]]; then
+              echo "Verified both live files at $(git rev-parse HEAD)"
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "::error::Published files do not match the pushed snapshot"
+          exit 1
