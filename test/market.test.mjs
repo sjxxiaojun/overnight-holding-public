@@ -235,3 +235,21 @@ test("short histories require a second provider to agree", async () => {
   );
   await assert.rejects(conflict.load(key, quote, prior), /disagreement/);
 });
+test("one dated short series during a 501 outage is excluded, never cached or used for voting", async () => {
+  const m = make(
+    (url) => (url.includes("gtimg") ? new Response(null, { status: 501 }) : Response.json(sina.slice(-8))),
+    { skipFT: true },
+  );
+  assert.equal(await m.load(key, quote), null);
+  assert.deepEqual(await m.load(key, quote, prior), { excludedShort: true });
+  assert.equal(m.cached(key), null);
+  await assert.rejects(m.load("600520.XSHG", quote, prior), /multiple unconfirmed/);
+});
+test("a previously complete history cannot silently shrink during an outage", async () => {
+  const m = make(
+    (url) => (url.includes("gtimg") ? new Response(null, { status: 501 }) : Response.json(sina.slice(-8))),
+    { skipFT: true },
+  );
+  m.remember(key, "tx", dates.slice(0, -1).map(bar));
+  assert.equal(await m.load(key, quote, prior), null);
+});

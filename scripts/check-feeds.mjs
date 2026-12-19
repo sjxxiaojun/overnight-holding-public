@@ -10,7 +10,9 @@ const keys = Object.keys(feed.memory.rows);
 assert.ok(keys.length >= 143);
 // Use the market date observed from quotes, never tomorrow's daily candle.
 let compared = 0;
-for (const key of keys.filter((_, i) => i % 10 === 0)) {
+const txKeys = keys.filter((k) => feed.cached(k).src === "tx");
+const stride = Math.max(1, Math.floor(txKeys.length / 15));
+for (const key of txKeys.filter((_, i) => i % stride === 0).slice(0, 15)) {
   const entry = feed.cached(key);
   if (entry.src !== "tx") continue;
   const other = await feed.history("sina", key, feed.health.day);

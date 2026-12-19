@@ -380,7 +380,8 @@ export class Market {
     this.health.misses++;
     // Keep the primary for date probes and a small daily-history budget. On a
     // cold cache, route the long tail before the primary starts returning 429.
-    const order = (this.health.requests["ft:daily"] || 0) >= 20 ? ["tx", "sina", "ft"] : ["ft", "tx", "sina"];
+    const backups = (this.health.requests["tx:daily"] || 0) >= 75 ? ["sina", "tx"] : ["tx", "sina"];
+    const order = (this.health.requests["ft:daily"] || 0) >= 20 ? [...backups, "ft"] : ["ft", ...backups];
     let short;
     for (const src of order) {
       let bars;
@@ -417,6 +418,15 @@ export class Market {
       this.health.sources[src] = (this.health.sources[src] || 0) + 1;
       this.remember(key, src, bars);
       return series([...bars, quote]);
+    }
+    // A dated short sequence cannot produce MA20. Never use it for a vote,
+    // holding verification, scoring or cache writes without corroboration.
+    if (short && prior && short.length >= 2 && (!old || old.bars.length <= short.length)) {
+      this.health.unconfirmedShort ??= [];
+      this.health.unconfirmedShort.push(key);
+      check(this.health.unconfirmedShort.length <= 1, "multiple unconfirmed short histories");
+      console.warn("Excluded short history pending corroboration", key, short.length);
+      return { excludedShort: true };
     }
     return null;
   }

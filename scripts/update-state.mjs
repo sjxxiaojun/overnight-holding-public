@@ -78,6 +78,7 @@ async function verifyPreviousPicks(state, targetDate, prior, market) {
     const quote = market.stocks.find(stock => stock.symkey === code);
     const bar = quote?.quoteBar ?? (await market.feed.tencent([code])).get(code);
     const data = market.cache.get(code) ?? await market.feed.load(code, bar, prior);
+    if (data?.excludedShort) throw Error("验证行情不完整");
     if (data) market.cache.set(code, data);
     const candle = (data?.ohlcs ?? []).find((item) => marketDateFromCandle(item) === targetDate);
     if (Number.isFinite(candle?.h) && candle.h > 0 && buyPrice > 0) {
