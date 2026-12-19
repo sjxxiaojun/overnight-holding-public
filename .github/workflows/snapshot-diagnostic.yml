@@ -2,8 +2,9 @@ name: Diagnose overnight snapshot (read only)
 
 on:
   push:
-    branches: ["fix/snapshot-reliability"]
+    branches: ["fix/snapshot-reliability", "fix/production-update-pages"]
     paths:
+      - ".github/workflows/update.yml"
       - "scripts/update-state.mjs"
       - "test/update-state.test.mjs"
       - ".github/workflows/snapshot-diagnostic.yml"
