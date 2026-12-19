@@ -1,7 +1,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 
 import { pathToFileURL } from "node:url";
-import { Market, normalizeSymbol, marketDateFromCandle, shanghaiDate } from "./market.mjs";
+import { Market, normalizeSymbol, marketDateFromCandle } from "./market.mjs";
 
 const STATE_PATH = new URL("../data/state.json", import.meta.url);
 const META_PATH = new URL("../data/meta.json", import.meta.url);
@@ -226,6 +226,7 @@ async function scanToday(targetDate, params, quotes) {
   const stockDataList = await mapWithConcurrency(candidates, 1, async (stock) => {
     if (stock.quoteDate !== targetDate) return null;
     const ohlcData = quotes.cache.get(stock.symkey) ?? await quotes.feed.load(stock.symkey, stock.quoteBar, quotes.prior);
+    if (!ohlcData && quotes.feed.size === 150) throw Error("历史行情缺失，停止发布 " + stock.symkey);
     if (!ohlcData?.ohlcs || ohlcData.ohlcs.length < 10) return null;
     return { stock, ohlcData };
   });
