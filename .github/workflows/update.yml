@@ -10,6 +10,7 @@ on:
         type: boolean
   schedule:
     - cron: "45 6 * * 1,2,3,4,5"
+    - cron: "17 9 * * 1,2,3,4,5"
 
 permissions:
   contents: read
@@ -29,10 +30,18 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - run: node --test test/update-state.test.mjs
+      - run: node --test test/*.test.mjs
+      - uses: actions/cache/restore@v4
+        if: inputs.diagnostic
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/market-v1.json
+          key: market-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: market-v1-
       - name: Probe live market without publishing
         if: inputs.diagnostic
         env:
+          MARKET_CACHE: ${{ runner.temp }}/market-v1.json
           DRY_RUN: "1"
           DIAGNOSTIC_LATEST: "1"
         run: node scripts/update-state.mjs
@@ -40,9 +49,38 @@ jobs:
         if: always()
         run: git diff --exit-code HEAD -- data/state.json data/meta.json
 
+  close:
+    needs: check
+    if: github.ref == 'refs/heads/main' && github.event.schedule == '17 9 * * 1,2,3,4,5'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/market-v1.json
+          key: market-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: market-v1-
+      - name: Append independently confirmed closing bars
+        env:
+          MARKET_CACHE: ${{ runner.temp }}/market-v1.json
+        run: node scripts/close-cache.mjs
+      - uses: actions/cache/save@v4
+        if: always() && !cancelled()
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/market-v1.json
+          key: market-v1-${{ github.run_id }}-${{ github.run_attempt }}
+
   update:
     needs: check
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.diagnostic == false))
+    if: github.ref == 'refs/heads/main' && (github.event.schedule == '45 6 * * 1,2,3,4,5' || (github.event_name == 'workflow_dispatch' && github.event.inputs.diagnostic == 'false'))
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -58,8 +96,22 @@ jobs:
           node-version: "22"
       - name: Require tested updater
         run: git diff --exit-code "$GITHUB_SHA" HEAD -- scripts/ test/ .github/workflows/update.yml
+      - uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/market-v1.json
+          key: market-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: market-v1-
       - name: Update snapshot
+        env:
+          MARKET_CACHE: ${{ runner.temp }}/market-v1.json
         run: node scripts/update-state.mjs
+      - uses: actions/cache/save@v4
+        if: always() && !cancelled()
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/market-v1.json
+          key: market-v1-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Validate latest date, picks and guard against history loss
         run: |
           node --input-type=module <<'NODE'

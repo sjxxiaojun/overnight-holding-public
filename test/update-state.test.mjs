@@ -11,6 +11,12 @@ function run(t, mode, target = "") {
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   for (const dir of ["scripts", "data"]) mkdirSync(join(cwd, dir));
   copyFileSync(new URL("../scripts/update-state.mjs", import.meta.url), join(cwd, "scripts/update-state.mjs"));
+  copyFileSync(new URL("../scripts/market.mjs", import.meta.url), join(cwd, "scripts/market.mjs"));
+  writeFileSync(join(cwd,"start.mjs"), `
+    import { main } from "./scripts/update-state.mjs";
+    import { Market } from "./scripts/market.mjs";
+    await main(new Market({pause:async()=>{},size:process.env.MODE==="multiPage"?6:3}));
+  `);
   const state = { history: { "2026-09-23": { picks: [{ symkey: "old" }] } } };
   if (!["noMA", "scan", "dry", "dryLatest", "once", "incomplete", "oldAggregate", "descending", "closeOnly", "multiPage"].includes(mode)) state.history["2026-12-08"] = { picks: [], circuit_breaker_triggered: true };
   if (["once", "incomplete", "oldAggregate"].includes(mode)) {
@@ -52,7 +58,7 @@ function run(t, mode, target = "") {
       return Response.json({code:200,data:mode === "descending" ? data.reverse() : data});
     };
   `);
-  const result = spawnSync(process.execPath, ["--import", "./stub.mjs", "scripts/update-state.mjs"],
+  const result = spawnSync(process.execPath, ["--import", "./stub.mjs", "start.mjs"],
     {cwd, encoding:"utf8", env:{ MODE:mode, DRY_RUN:["dry","dryLatest"].includes(mode) ? "1" : "", DIAGNOSTIC_LATEST:["dryLatest","latestWithoutDry"].includes(mode) ? "1" : "", TARGET_DATE:target }});
   const read = name => readFileSync(join(cwd, "data", name + ".json"), "utf8");
   if (result.status !== 0 || ["dry","dryLatest"].includes(mode)) {
