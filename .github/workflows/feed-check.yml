@@ -1,0 +1,22 @@
+name: V4.3 market check (read only)
+on:
+  push:
+    branches: ["feat/v4.3-market-resilience"]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: node --test test/*.test.mjs
+      - name: Read-only backup source check
+        run: node scripts/check-feeds.mjs
+      - if: always()
+        run: git diff --exit-code HEAD -- data
