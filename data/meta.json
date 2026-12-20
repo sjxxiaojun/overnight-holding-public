@@ -1,27 +1,57 @@
 {
-  "generatedAt": "2026-10-08T11:59:25.679Z",
+  "generatedAt": "2026-12-20T12:16:41.379Z",
   "source": "local-snapshot",
-  "targetDate": "2026-09-25",
-  "historyCount": 85,
+  "schemaVersion": "v4.0",
+  "strategy": "v4_dual_track_fs",
+  "targetDate": "2026-12-18",
+  "historyCount": 140,
+  "latestEngineVersion": "v4",
+  "latestMode": "CASH_DEFENSE",
+  "latestModeLabel": "空仓防守模式（现金 / 国债逆回购）",
   "verification": {
     "verified": true,
-    "previousDate": "2026-09-23",
-    "verifiedOn": "2026-09-24",
-    "winRate": 0.2,
-    "message": "2026-09-23 的验证汇总来自本地运行快照。"
+    "verificationVersion": "v4_close_sell_net",
+    "previousDate": "2026-12-17",
+    "verifiedOn": "2026-12-18",
+    "costRate": 0.0015,
+    "winRateNet": 0,
+    "avgNetRet": -0.03261,
+    "portfolioNetRet": -0.013044,
+    "deployedWeight": 0.4,
+    "legacyWinRate": 0.4,
+    "message": "2026-12-17 已按 V4 T+1 收盘净收益口径核验：组合净贡献 -1.30%，净盈利胜率 0.0%。"
   },
   "optimization": {
-    "modeSignal": "本地快照",
+    "modeSignal": "V4 审计固定参数",
     "params": {
-      "min_turnover": 350000000,
-      "max_dist_ma10": 0.05,
-      "max_amplitude": 0.095,
-      "min_drop_5d": -0.08669999999999999
+      "strategy_version": "v4_dual_track_fs",
+      "cost_rate": 0.0015,
+      "max_slots": 5,
+      "min_amount_base": 150000000,
+      "min_price": 2,
+      "c1_adv_ratio_th": 0.2,
+      "c1_ret1_min": -0.015,
+      "c1_close_pos_min": 0.55,
+      "c1_fusion_slots": 3,
+      "c2_median_ret_3d_th": -0.03,
+      "c2_ret3_max": -0.05,
+      "c2_ret1_max": -0.015,
+      "c2_close_pos_min": 0.35,
+      "c2_min_amount": 200000000,
+      "c3_prev_adv_th": 0.3,
+      "c3_now_adv_th": 0.5,
+      "c3_mean_close_pos_th": 0.65,
+      "c3_min_amount": 200000000,
+      "c3_ret1_min": -0.03,
+      "c3_ret1_max": 0.04
     },
     "previousDate": null
   },
   "scan": {
     "skipped": true,
-    "reason": "同步本地已生成的历史记录与最新快照"
+    "reason": "同步本地 V4 skill 快照与历史记录",
+    "mode": "CASH_DEFENSE",
+    "pickCount": 0,
+    "avoidCount": 4
   }
 }

@@ -18,11 +18,43 @@ function run(t, mode, target = "") {
     await main(new Market({pause:async()=>{},size:process.env.MODE==="multiPage"?6:3}));
   `);
   const state = { history: { "2026-09-23": { picks: [{ symkey: "old" }] } } };
-  if (!["noMA", "scan", "dry", "dryLatest", "once", "incomplete", "oldAggregate", "descending", "closeOnly", "multiPage"].includes(mode)) state.history["2026-12-08"] = { picks: [], circuit_breaker_triggered: true };
+  if (!["noMA", "scan", "dry", "dryLatest", "once", "incomplete", "oldAggregate", "descending", "closeOnly", "multiPage", "v4Verify", "v4VerifiedSkip", "v4CashDefense"].includes(mode)) state.history["2026-12-08"] = { picks: [], circuit_breaker_triggered: true };
   if (["once", "incomplete", "oldAggregate"].includes(mode)) {
     state.params = { min_turnover: 300000000 };
     state.history["2026-12-07"] = { picks: [{symkey:"600002.XSHG", buy_price:1}, {symkey:mode === "incomplete" ? "600001.XSHG" : "600003.XSHG", buy_price:1}] };
     if (mode === "oldAggregate") Object.assign(state.history["2026-12-07"], { win_rate:0, verified_on:"2026-12-08" });
+  }
+  if (["v4Verify", "v4VerifiedSkip", "v4CashDefense"].includes(mode)) {
+    state.schema_version = "v4.0";
+    state.params = { strategy_version: "v4_dual_track_fs", cost_rate: 0.0015, max_slots: 5 };
+    if (mode === "v4CashDefense") {
+      state.history["2026-12-08"] = {
+        engine_version: "v4",
+        mode: "CASH_DEFENSE",
+        mode_label: "空仓防守模式（现金 / 国债逆回购）",
+        picks: [],
+        avoid_buys: [],
+      };
+    } else {
+      state.history["2026-12-07"] = {
+        engine_version: "v4",
+        mode: "TRACK_A_C1",
+        sizing: { slot_weight: 0.1, max_slots: 5, deployed_weight: 0.2, cash_weight: 0.8 },
+        picks: [
+          { symkey: "600002.XSHG", name: "600002", buy_price: 0.95, slot_weight: 0.1, position: "10%" },
+          { symkey: "600003.XSHG", name: "600003", buy_price: 1.0, slot_weight: 0.1, position: "10%" },
+        ],
+      };
+      if (mode === "v4VerifiedSkip") {
+        Object.assign(state.history["2026-12-07"], {
+          verified_on: "2026-12-08",
+          verification_version: "v4_close_sell_net",
+          win_rate_net: 0.5,
+          portfolio_net_ret: 0.005,
+          verification_details: [{ symkey: "600002.XSHG", win: true }],
+        });
+      }
+    }
   }
   const original = JSON.stringify(state);
   writeFileSync(join(cwd, "data/state.json"), original);
@@ -129,4 +161,38 @@ test("distinct gateway pages are both scanned", t => {
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.meta.scan.candidateCount, 6);
   assert.equal(r.meta.scan.usableCount, 5);
+});
+
+test("V4 state preserves audited params and CASH_DEFENSE without legacy pollution", t => {
+  const r = run(t, "v4CashDefense");
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.state.schema_version, "v4.0");
+  assert.equal(r.state.params.strategy_version, "v4_dual_track_fs");
+  assert.equal(r.state.params.min_turnover, undefined);
+  assert.equal(r.state.history["2026-12-08"].mode, "CASH_DEFENSE");
+  assert.deepEqual(r.state.history["2026-12-08"].picks, []);
+  assert.equal(r.meta.optimization.modeSignal, "保持(V4)");
+  assert.equal(r.meta.scan.skipped, true);
+});
+
+test("V4 picks verify with honest T+1 close-sell net return after 0.15% cost", t => {
+  const r = run(t, "v4Verify");
+  assert.equal(r.status, 0, r.stderr);
+  const rec = r.state.history["2026-12-07"];
+  assert.equal(rec.verification_version, "v4_close_sell_net");
+  assert.equal(rec.verified_on, "2026-12-08");
+  assert.equal(rec.win_rate_net, 0.5);
+  assert.equal(rec.deployed_weight, 0.2);
+  assert.equal(rec.verification_details.length, 2);
+  assert.equal(rec.verification_details[0].win, true);
+  assert.equal(rec.verification_details[1].win, false);
+  assert.ok(rec.portfolio_net_ret > 0);
+  assert.equal(r.state.params.min_turnover, undefined);
+});
+
+test("already-verified V4 record is preserved without re-verifying", t => {
+  const r = run(t, "v4VerifiedSkip");
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.meta.verification.newlyVerified, false);
+  assert.equal(r.state.history["2026-12-07"].portfolio_net_ret, 0.005);
 });

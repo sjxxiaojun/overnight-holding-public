@@ -12,6 +12,7 @@ const DEFAULT_PARAMS = {
   max_amplitude: 0.15,
   min_drop_5d: -0.15,
 };
+const V4_COST_RATE = 0.0015;
 
 const MAINLINE_KEYWORDS = ["富联", "旭创", "澜起", "兆易", "阳光电源", "芯片", "半导体", "光通信", "光模块", "服务器", "储能"];
 const AVOID_KEYWORDS = ["卫星", "航天", "军工", "光", "芯", "科技", "通信", "半导体", "智能", "阳光", "富联", "旭创", "澜起", "兆易", "电子", "芯原", "光迅"];
@@ -22,6 +23,31 @@ function safeNumber(value, fallback = 0) {
 
 function round2(value) {
   return Math.round(value * 100) / 100;
+}
+
+function roundN(value, digits = 6) {
+  const factor = 10 ** digits;
+  return Math.round(value * factor) / factor;
+}
+
+function isV4State(state) {
+  return state?.schema_version === "v4.0" || state?.params?.strategy_version === "v4_dual_track_fs";
+}
+
+function isV4Verification(record) {
+  return (
+    record?.verification_version === "v4_close_sell_net" ||
+    (Array.isArray(record?.verification_details) && Number.isFinite(record?.portfolio_net_ret))
+  );
+}
+
+function parseSlotWeight(pick, fallback = 0.1) {
+  if (Number.isFinite(pick?.slot_weight) && pick.slot_weight > 0) return pick.slot_weight;
+  if (typeof pick?.position === "string" && pick.position.trim().endsWith("%")) {
+    const parsed = Number.parseFloat(pick.position.trim().slice(0, -1)) / 100;
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return fallback;
 }
 
 function historyDates(state) {
@@ -50,6 +76,21 @@ async function verifyPreviousPicks(state, targetDate, prior, market) {
   if (previous.date !== prior || (previous.record.verified_on && previous.record.verified_on !== targetDate)) {
     return { verified: false, previousDate: previous.date, message: "非相邻交易日或已有验证，保留原记录" };
   }
+  if (isV4Verification(previous.record)) {
+    const details = previous.record.verification_details || [];
+    const wins = details.filter((row) => row.win).length;
+    return {
+      verified: true,
+      newlyVerified: false,
+      verificationVersion: previous.record.verification_version || "v4_close_sell_net",
+      previousDate: previous.date,
+      total: details.length || previous.record.picks.length,
+      wins,
+      winRateNet: safeNumber(previous.record.win_rate_net),
+      portfolioNetRet: safeNumber(previous.record.portfolio_net_ret),
+      message: `${previous.date} 已按 V4 收盘净收益口径在 ${previous.record.verified_on || targetDate} 核验过。`,
+    };
+  }
   const hasDetails = previous.record.picks.every((pick) => pick.reached_target != null && pick.today_high);
   if (previous.record.verified_on || Number.isFinite(previous.record.win_rate)) {
     if (!hasDetails) return {
@@ -64,6 +105,87 @@ async function verifyPreviousPicks(state, targetDate, prior, market) {
       wins,
       winRate: safeNumber(previous.record.win_rate),
       message: `${previous.date} 已在 ${targetDate} 验证过。`,
+    };
+  }
+
+  if (previous.record.engine_version === "v4") {
+    const costRate = Number.isFinite(state.params?.cost_rate) ? state.params.cost_rate : V4_COST_RATE;
+    const defaultSlotWeight = Number.isFinite(previous.record.sizing?.slot_weight)
+      ? previous.record.sizing.slot_weight
+      : 0.1;
+    let wins = 0;
+    let total = 0;
+    let totalContrib = 0;
+    let deployedWeight = 0;
+    const netRets = [];
+    const details = [];
+
+    for (const pick of previous.record.picks) {
+      const buyPrice = safeNumber(pick.buy_price);
+      const code = normalizeSymbol(pick.symkey);
+      const quote = market.stocks.find((stock) => stock.symkey === code);
+      const bar = quote?.quoteBar ?? (await market.feed.tencent([code])).get(code);
+      const data = market.cache.get(code) ?? (await market.feed.load(code, bar, prior));
+      if (data?.excludedShort) throw Error("验证行情不完整");
+      if (data) market.cache.set(code, data);
+      const candle = (data?.ohlcs ?? []).find((item) => marketDateFromCandle(item) === targetDate);
+      if (Number.isFinite(candle?.c) && candle.c > 0 && buyPrice > 0) {
+        total += 1;
+        const grossRet = (candle.c - buyPrice) / buyPrice;
+        const netRet = grossRet - costRate;
+        const slotWeight = parseSlotWeight(pick, defaultSlotWeight);
+        const contrib = netRet * slotWeight;
+        const win = netRet > 0;
+        if (win) wins += 1;
+        netRets.push(netRet);
+        totalContrib += contrib;
+        deployedWeight += slotWeight;
+        details.push({
+          symkey: pick.symkey,
+          name: pick.name,
+          buy_price: roundN(buyPrice, 4),
+          next_open: roundN(candle.o, 4),
+          next_high: roundN(candle.h, 4),
+          next_low: roundN(candle.l, 4),
+          next_close: roundN(candle.c, 4),
+          gross_ret: roundN(grossRet, 6),
+          net_ret: roundN(netRet, 6),
+          slot_weight: roundN(slotWeight, 4),
+          contrib: roundN(contrib, 6),
+          win,
+          qfq_calibrated: false,
+        });
+      }
+    }
+
+    if (total !== previous.record.picks.length) throw new Error("验证行情不完整");
+    const winRateNet = total > 0 ? wins / total : 0;
+    const avgNetRet = netRets.length ? netRets.reduce((a, b) => a + b, 0) / netRets.length : 0;
+    if (total > 0) {
+      previous.record.verified_on = targetDate;
+      previous.record.verification_version = "v4_close_sell_net";
+      previous.record.cost_rate = costRate;
+      previous.record.win_rate_net = roundN(winRateNet, 6);
+      previous.record.avg_net_ret = roundN(avgNetRet, 6);
+      previous.record.portfolio_net_ret = roundN(totalContrib, 6);
+      previous.record.deployed_weight = roundN(deployedWeight, 4);
+      previous.record.verification_details = details;
+    }
+
+    return {
+      verified: total > 0,
+      newlyVerified: total > 0,
+      verificationVersion: "v4_close_sell_net",
+      previousDate: previous.date,
+      total,
+      wins,
+      winRateNet: roundN(winRateNet, 6),
+      avgNetRet: roundN(avgNetRet, 6),
+      portfolioNetRet: roundN(totalContrib, 6),
+      message:
+        total > 0
+          ? `V4 收盘净收益核验完毕：${total} 只标的，净盈利 ${wins} 只，组合净贡献 ${totalContrib >= 0 ? "+" : ""}${(totalContrib * 100).toFixed(2)}%。`
+          : `${targetDate} 未找到可用于验证的行情数据。`,
     };
   }
 
@@ -113,6 +235,9 @@ async function verifyPreviousPicks(state, targetDate, prior, market) {
 }
 
 function optimizeParams(state, verification) {
+  if (isV4State(state)) {
+    return { modeSignal: "保持(V4)", params: state.params || {}, previousDate: null };
+  }
   state.params = { ...DEFAULT_PARAMS, ...(state.params || {}) };
   if (!verification.newlyVerified) return { modeSignal: "保持", params: state.params, previousDate: null };
 
@@ -346,7 +471,9 @@ async function scanToday(targetDate, params, quotes) {
 
 async function update(feed) {
   const state = JSON.parse(await readFile(STATE_PATH, "utf8"));
-  state.params = { ...DEFAULT_PARAMS, ...(state.params || {}) };
+  if (!isV4State(state)) {
+    state.params = { ...DEFAULT_PARAMS, ...(state.params || {}) };
+  }
   state.history = state.history || {};
 
   const market = await feed.probe();
@@ -361,13 +488,14 @@ async function update(feed) {
   const optimization = optimizeParams(state, verification);
   const existingToday = state.history[targetDate];
   const forceScan = process.env.FORCE_SCAN === "1";
-  if (forceScan && existingToday?.circuit_breaker_triggered) {
-    throw new Error("拒绝覆盖已记录的熔断空仓");
+  if (forceScan && (existingToday?.circuit_breaker_triggered || existingToday?.mode === "CASH_DEFENSE")) {
+    throw new Error("拒绝覆盖已记录的空仓防守或熔断记录");
   }
   let scan = null;
 
   if (forceScan || !Array.isArray(existingToday?.picks)) {
-    scan = await scanToday(targetDate, optimization.params, market);
+    const scanParams = isV4State(state) ? { ...DEFAULT_PARAMS } : optimization.params;
+    scan = await scanToday(targetDate, scanParams, market);
     state.history[targetDate] = {
       ...existingToday,
       picks: scan.picks,
@@ -378,6 +506,7 @@ async function update(feed) {
   const meta = {
     generatedAt: new Date().toISOString(),
     source: "github-actions",
+    schemaVersion: state.schema_version || "v3",
     marketProvider: feed.health.ranking,
     marketHealth: feed.health,
     strategy: "legacy-public-js",

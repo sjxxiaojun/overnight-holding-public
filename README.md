@@ -1,10 +1,26 @@
 # 隔夜持股公开版
 
-这是从本地 `overnight-holding` skill 的 `state.json` 生成的静态公开站。
+这是从本地 `overnight-holding` skill 的 `state.json` 生成的静态公开站，全面兼容 **V4 全A股事件驱动双轨狙击架构** 与历史 **V3 记录**。
 
 - 托管目标：GitHub Pages
-- 数据来源：本地 skill 快照
+- 数据来源：本地 V4 skill 快照（`schema_version: "v4.0"`，`strategy_version: "v4_dual_track_fs"`）
 - 运行形态：纯 HTML/CSS/JS，无服务端、无登录、无付费资源
+
+## V4 仪表盘特性
+
+- **双轨事件状态与全市场宽度**：原生展示 `TRACK_A_C1`（冰点抗跌）、`TRACK_A_C2`（连跌三日超跌承接）、`TRACK_A_FUSION`（双引擎融合）、`TRACK_B_C3`（低波主板防守轮动）与 `CASH_DEFENSE`（非事件日主动空仓 / 国债逆回购）五种模式，并呈现全A上涨占比、个股中位数涨跌、3日累计中位数、平均收盘位与事件触发器状态。
+- **固定 5 槽位与 T+1 收盘退出纪律**：展示固定槽位使用率、单槽权重（半仓 10%/槽或满仓 20%/槽）、账户权限护栏（默认主板 + 创业板，严禁科创板 `68*` 与北交所）及 `T+1 14:50 收盘卖出` 规则与 `-7%` 黑天鹅防线。
+- **诚实净收益核验与 V3 历史兼容**：区分展示 V4 扣除 0.15% 双边成本后的真实 T+1 收盘组合净贡献（`portfolio_net_ret` / `net_ret` / `win_rate_net`）与历史 V3 次日冲高 ≥2% 胜率记录，不混用口径。
+
+## 本地快照同步
+
+使用仓库内置同步脚本将本地 `state.json` 清洗、隐私校验并生成公开快照（`data/state.json` 与 `data/meta.json`）：
+
+```sh
+node scripts/sync-local-snapshot.mjs --source /path/to/state.json
+```
+
+脚本会自动校验并拦截任何本机绝对路径或凭据字段，确保公开数据零隐私泄漏。
 
 ## 自动更新
 
