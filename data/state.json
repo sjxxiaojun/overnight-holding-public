@@ -11362,6 +11362,92 @@
           "reason": "大涨冲高回落（+10.64%，收盘位 0.04，成交 8.1亿），长上影派发分歧大，切忌追涨"
         }
       ]
+    },
+    "2026-12-22": {
+      "picks": [
+        {
+          "symkey": "603667.XSHG",
+          "name": "五洲新春",
+          "score": 70,
+          "buy_price": 64.94,
+          "trigger_low": 64.29,
+          "trigger_high": 65.26,
+          "trigger_range": "64.29 - 65.26",
+          "stop_loss": 63.12,
+          "take_profit": 66.69,
+          "position": "8%",
+          "plan": "主板标的，次日冲高优先兑现；弱开跌破买入价分批退出"
+        },
+        {
+          "symkey": "601899.XSHG",
+          "name": "紫金矿业",
+          "score": 70,
+          "buy_price": 24.78,
+          "trigger_low": 24.53,
+          "trigger_high": 24.9,
+          "trigger_range": "24.53 - 24.9",
+          "stop_loss": 24.09,
+          "take_profit": 25.45,
+          "position": "8%",
+          "plan": "主板标的，次日冲高优先兑现；弱开跌破买入价分批退出"
+        },
+        {
+          "symkey": "000831.XSHE",
+          "name": "中国稀土",
+          "score": 70,
+          "buy_price": 44.04,
+          "trigger_low": 43.6,
+          "trigger_high": 44.26,
+          "trigger_range": "43.6 - 44.26",
+          "stop_loss": 42.81,
+          "take_profit": 45.23,
+          "position": "8%",
+          "plan": "主板标的，次日冲高优先兑现；弱开跌破买入价分批退出"
+        },
+        {
+          "symkey": "600171.XSHG",
+          "name": "上海贝岭",
+          "score": 70,
+          "buy_price": 25.16,
+          "trigger_low": 24.91,
+          "trigger_high": 25.29,
+          "trigger_range": "24.91 - 25.29",
+          "stop_loss": 24.46,
+          "take_profit": 25.84,
+          "position": "8%",
+          "plan": "主板标的，次日冲高优先兑现；弱开跌破买入价分批退出"
+        },
+        {
+          "symkey": "300454.XSHE",
+          "name": "深信服",
+          "score": 70,
+          "buy_price": 154.55,
+          "trigger_low": 153,
+          "trigger_high": 155.32,
+          "trigger_range": "153 - 155.32",
+          "stop_loss": 150.22,
+          "take_profit": 158.72,
+          "position": "8%",
+          "plan": "高波动标的，注意10日线附近低吸试仓，次日弱开按规则退出"
+        }
+      ],
+      "avoid_buys": [
+        {
+          "symkey": "688630.XSHG",
+          "name": "芯碁微装",
+          "reason": "跌幅约-9.0%且跌停，5日跌幅约-17.7%，属于高位急跌，不适合尾盘接飞刀"
+        },
+        {
+          "symkey": "002368.XSHE",
+          "name": "太极股份",
+          "reason": "涨幅约8.4%、振幅约6.2%，强但不是低吸点，次日容易分歧"
+        },
+        {
+          "symkey": "002045.XSHE",
+          "name": "国光电器",
+          "reason": "跌幅约-10.0%且跌停，5日跌幅约31.7%，属于高位急跌，不适合尾盘接飞刀"
+        }
+      ]
     }
   }
 }

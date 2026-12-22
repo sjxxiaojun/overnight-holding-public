@@ -1,28 +1,47 @@
 {
-  "generatedAt": "2026-12-20T12:16:41.379Z",
-  "source": "local-snapshot",
+  "generatedAt": "2026-12-22T14:40:41.137Z",
+  "source": "github-actions",
   "schemaVersion": "v4.0",
-  "strategy": "v4_dual_track_fs",
-  "targetDate": "2026-12-18",
-  "historyCount": 140,
-  "latestEngineVersion": "v4",
-  "latestMode": "CASH_DEFENSE",
-  "latestModeLabel": "空仓防守模式（现金 / 国债逆回购）",
+  "marketProvider": "ftshare",
+  "marketHealth": {
+    "requests": {
+      "ft:rank": 2,
+      "ft:daily": 21,
+      "tx:daily": 76,
+      "sina:daily": 55
+    },
+    "errors": {
+      "tx:daily": 1
+    },
+    "ms": {
+      "ft:rank": 1777,
+      "ft:daily": 7992,
+      "tx:daily": 19751,
+      "sina:daily": 15422
+    },
+    "sources": {
+      "ft": 21,
+      "tx": 75,
+      "sina": 54
+    },
+    "hits": 0,
+    "misses": 150,
+    "quoteRange": [
+      "2026-12-22T07:59:12.000Z",
+      "2026-12-22T08:00:11.000Z"
+    ],
+    "ranking": "ftshare",
+    "day": "2026-12-22"
+  },
+  "strategy": "legacy-public-js",
+  "targetDate": "2026-12-22",
   "verification": {
-    "verified": true,
-    "verificationVersion": "v4_close_sell_net",
+    "verified": false,
     "previousDate": "2026-12-17",
-    "verifiedOn": "2026-12-18",
-    "costRate": 0.0015,
-    "winRateNet": 0,
-    "avgNetRet": -0.03261,
-    "portfolioNetRet": -0.013044,
-    "deployedWeight": 0.4,
-    "legacyWinRate": 0.4,
-    "message": "2026-12-17 已按 V4 T+1 收盘净收益口径核验：组合净贡献 -1.30%，净盈利胜率 0.0%。"
+    "message": "非相邻交易日或已有验证，保留原记录"
   },
   "optimization": {
-    "modeSignal": "V4 审计固定参数",
+    "modeSignal": "保持(V4)",
     "params": {
       "strategy_version": "v4_dual_track_fs",
       "cost_rate": 0.0015,
@@ -48,10 +67,16 @@
     "previousDate": null
   },
   "scan": {
-    "skipped": true,
-    "reason": "同步本地 V4 skill 快照与历史记录",
-    "mode": "CASH_DEFENSE",
-    "pickCount": 0,
-    "avoidCount": 4
+    "picks": [
+      "五洲新春(603667.XSHG)",
+      "紫金矿业(601899.XSHG)",
+      "中国稀土(000831.XSHE)",
+      "上海贝岭(600171.XSHG)",
+      "深信服(300454.XSHE)"
+    ],
+    "avoidCount": 3,
+    "candidateCount": 150,
+    "usableCount": 149,
+    "filteredCount": 108
   }
 }
